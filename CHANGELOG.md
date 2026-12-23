@@ -1,14 +1,28 @@
 # Changelog
 
-## v0.7.0 (2026-07-20)
+## v0.7.0 (unreleased)
+
+Versions 0.5.0 to 0.6.0 have no protection against server-side request forgery (SSRF). A URL, or a page that redirects, could make them fetch services on the local machine or network and return the content, or read local files through `file://`. Upgrade if you fetch URLs or pages you do not control.
+
+### Security
+- All outbound connections, from httpx and from Chromium, go through a local egress proxy (`_egress.py`) that checks the address it is about to connect to and refuses loopback, private, link-local and other non-public ones. This covers redirects, popups, WebSockets, prefetches and DNS rebinding. WebRTC is restricted to the same proxy.
+- SSRF guard (`_ssrf.py`) on the tool input, on every httpx redirect hop, and on the browser requests Chromium lets us intercept. Only `http` and `https` URLs are accepted.
+- Chromium runs with its sandbox on.
+- Limits on page size (5 MiB), on decompression, and on the total time of each fetch, so one page cannot freeze the server or hold the browser. Text extraction no longer runs on the event loop.
+- The release workflow publishes from a separate job, uses pinned actions and build tools, and refuses a tag that is not on `main` or does not match the package version.
 
 ### Added
-- HTTP transport (`serve_http.py`, `web-to-markdown-http` entrypoint): serves the existing tool over streamable HTTP via uvicorn so remote clients (e.g. the mobile app) can reach it. Gated by a `?key=` query-string token (the only auth a headerless MCP client can carry), with keys read from a file and rotatable without restart, a per-IP rate limit, `key=` scrubbed from logs, and fail-closed on a missing key file. stdio behavior unchanged.
-- SSRF guard (`_ssrf.py`) enforced across all fetch tiers: tool input, every httpx redirect hop, and every browser request via `page.route`. Blocks non-http(s) schemes and hosts resolving to private/loopback/link-local/reserved addresses (including IPv4-mapped IPv6 and integer/hex IP literals). Short-TTL decision cache.
+- HTTP transport (`serve_http.py`, `web-to-markdown-http` entrypoint): serves the existing tool over streamable HTTP via uvicorn so remote clients (e.g. the mobile app) can reach it. Gated by a `?key=` query-string token (the only auth a headerless MCP client can carry), with keys read from a file and rotatable without restart, a per-IP rate limit, a Host/Origin allowlist (`WTM_ALLOWED_HOSTS`), query strings scrubbed from logs, and fail-closed on a missing key file.
 - Browser-concurrency semaphore (`WTM_BROWSER_CONCURRENCY`, default 1): serializes headless Chromium to bound RAM/CPU; HTTP tiers stay concurrent.
-- `tests/test_ssrf.py` covering the guard; `docs/security.md` documenting the threat model, controls, tunables, and known residuals (DNS rebinding, octal obfuscation).
+- `docs/security.md`: the threat model, controls, tunables, and known residuals.
 
 ### Changed
+- URLs on private networks and localhost are refused. There is no setting to allow them.
+- Pages over 5 MiB are refused. `WTM_MAX_BODY_BYTES` changes the limit.
+- On Linux, browser-tier fetches fail where Chromium's sandbox cannot start: as root, in Docker with its default settings, and on Ubuntu 23.10 or later without an AppArmor profile for Chromium. `WTM_CHROMIUM_SANDBOX=0` turns the sandbox off; see `docs/security.md` first.
+- `HTTP_PROXY` and `HTTPS_PROXY` are ignored.
+- `timeout_ms` is limited to 120000 and `poll_budget_ms` to 30000.
+- Requires fastmcp 3.4.3 and patchright 1.58.0 or later.
 - httpx fast-path now uses `follow_redirects=False` with a manual, per-hop guarded redirect loop.
 
 ## v0.6.0 (2026-04-28)

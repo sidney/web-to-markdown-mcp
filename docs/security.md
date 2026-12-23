@@ -3,8 +3,8 @@
 This documents the security-relevant design of web-to-markdown-mcp: what the
 threats are, how the code defends against them, what is deliberately left
 open, and the operational knobs that affect the tradeoffs. Read this before
-changing the fetch path (`server.py`), the SSRF guard (`_ssrf.py`), or the
-HTTP entrypoint (`serve_http.py`).
+changing the fetch path (`server.py`), the egress proxy (`_egress.py`), the URL
+guard (`_ssrf.py`), or the HTTP entrypoint (`serve_http.py`).
 
 ## Threat model
 
@@ -23,40 +23,105 @@ the box's network, or the cloud metadata endpoint (`169.254.169.254`), and
 return their contents. On the deploy box the server also has egress through a
 VPN, so it is additionally a potential open proxy.
 
-Two controls address these:
+A fetched page is hostile input in its own right: it runs script in our browser,
+so it can also try to exhaust the server or exploit Chromium.
+
+The main controls:
 
 - The **`?key=` gate** (`serve_http.py`) is the sole authentication. The
   mobile MCP client cannot send custom headers, so the key rides in the query
   string. This is what stops the endpoint being an open proxy.
-- The **SSRF IP denylist** (`_ssrf.py`) is what stops the fetcher reaching
+- The **egress proxy** (`_egress.py`) is what stops the fetcher reaching
   internal/link-local/loopback targets regardless of who is authenticated.
   It is load-bearing precisely *because* there is no domain allowlist.
+- **Hard limits** (`server.py`) bound the size and time of each fetch.
+- **Chromium's sandbox** confines a compromised renderer.
 
-## The SSRF guard runs at three depths
+## SSRF: one control at the socket, one check at the URL
 
-One check at the entrypoint is not enough, because redirects and the browser
-introduce hops the entrypoint never sees. The guard therefore runs in three
-places (all in `server.py`, guard logic in `_ssrf.py`):
+### The egress proxy is the control
 
-1. **Tool input** — `fetch_url_as_markdown` calls `assert_url_allowed(url)`
-   before any network activity. Rejects non-http(s) schemes and hosts that
-   resolve to a disallowed address.
-2. **httpx tier, every redirect hop** — the fast-path client runs with
-   `follow_redirects=False`; `_guarded_get` follows redirects manually and
-   re-checks each hop, so a 302 into an internal IP raises instead of being
-   followed.
-3. **Browser tier, every request** — `_guard_route` is installed via
-   `page.route("**/*", ...)` and vets the navigation, browser-driven
-   redirects, and subresources. These are the hops httpx can't see once
-   Chromium is driving.
+`_egress.PinningProxy` is a small forward proxy on a random loopback port. httpx
+and Chromium are both configured to send everything through it. For each
+connection it resolves the host once, classifies every address it got, and
+connects to the vetted address itself.
 
-What the guard classifies as disallowed (`_ssrf._reason_disallowed`):
-loopback, link-local (includes the `169.254.169.254` metadata IP), private
-(RFC1918 + ULA), reserved, multicast, and unspecified. It unwraps IPv4-mapped,
-6to4, and Teredo IPv6 to classify the embedded IPv4, and parses integer/hex IP
-literals (`http://2130706433/`) that would otherwise bypass dotted-quad checks.
-If a host resolves to multiple addresses and *any* one is disallowed, the URL
-is rejected.
+The decision is made on the address actually dialled, so it does not depend on
+how a URL was spelled, which parser read it, what triggered the request, or
+whether DNS changes its answer afterwards. If *any* resolved address is
+disallowed, the connection is refused.
+
+These settings in `server.py` keep requests from going around the proxy or the
+URL guard. Do not remove any of them:
+
+| Setting | Without it |
+| --- | --- |
+| Chromium proxy bypass `<-loopback>` | Chromium connects to localhost directly. |
+| `--force-webrtc-ip-handling-policy=disable_non_proxied_udp` | WebRTC sends UDP directly. (The similarly named `--webrtc-ip-handling-policy` does not stop it.) |
+| httpx `trust_env=False` | `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY` could redirect or exempt requests. |
+| `service_workers="block"` | Service-worker requests are not offered to the URL guard. |
+
+What counts as disallowed (`_egress.reason_disallowed`): loopback, link-local
+(includes the `169.254.169.254` metadata IP), private (RFC1918 + ULA), reserved,
+multicast, unspecified, site-local (`fec0::/10`), and anything else that is not
+globally routable, such as `100.64.0.0/10` (CGNAT, Tailscale). It unwraps
+IPv4-mapped, 6to4, Teredo and NAT64 IPv6 and classifies the embedded IPv4.
+
+### The URL guard is a second layer
+
+`_ssrf.assert_url_allowed` applies the same classification to a URL before a
+request is made. It gives the caller a clear refusal, and it is where non-http(s)
+schemes are rejected. It runs on:
+
+1. **Tool input**, before any network activity. The URL is first converted to
+   httpx's canonical form, so the guard and the fetch tiers read the same host.
+2. **Every httpx redirect hop.** `_guarded_get` follows redirects manually.
+3. **Browser requests that Chromium offers to `context.route`** (`_guard_route`).
+
+It is **not sufficient by itself**. Chromium never offers redirect hops,
+WebSockets, prefetches, prerenders or WebRTC to a route handler, and the guard's
+DNS lookup is separate from the connection's. Up to v0.7.0's pre-release code
+this guard was the only control, and all of those got past it.
+
+Integer, hex, octal and short IPv4 forms (`http://2130706433/`,
+`http://01200000001/`) are resolved with `getaddrinfo`, the way the connection
+resolves them. Do not add a hand-written parser for them: an earlier one read a
+leading zero as decimal and let `01200000001` through to `10.0.0.1`.
+
+## Limits on each fetch
+
+Constants in `server.py`. Tool arguments are clamped and cannot raise them.
+
+| Limit | Value | Why |
+| --- | --- | --- |
+| Page size, after decompression and for the rendered page | 5 MiB (`WTM_MAX_BODY_BYTES`) | Bounds memory and extraction time. The largest real page measured was 4.1 MiB. |
+| Accepted content encodings (httpx tier) | one layer of gzip or deflate | A 2 KiB `gzip, gzip` response used 3 GiB of memory. |
+| Whole httpx tier, all redirects | 20 s | httpx's own timeout is per read. |
+| One extraction | 20 s | |
+| `timeout_ms` / `poll_budget_ms` | at most 120 s / 30 s | One call cannot hold the browser for longer. |
+| Whole browser fetch | the two above + 10 s | A page that hangs loses the browser slot. |
+| Waiting for the browser slot | 30 s | |
+
+- **Extraction runs in its own threads.** On the event loop, one 8 MiB page
+  stopped the whole server for 41 s. The pool is separate from the default one
+  so that slow pages cannot delay DNS lookups. A timed-out extraction keeps its
+  thread until it finishes.
+- **The size of a rendered page is checked inside the browser** (`_page_html`).
+  Do not replace it with `page.content()`, which copies the document into this
+  process first: on macOS a 100 MiB page used 6.7 GiB here.
+
+## Chromium sandbox
+
+Chromium runs with its sandbox on. Playwright's default is off. On Linux the
+sandbox needs unprivileged user namespaces, which some environments restrict:
+Ubuntu 23.10 and later (through AppArmor), Docker's default seccomp profile, and
+anything running as root. Browser-tier fetches then fail with an error that
+names `WTM_CHROMIUM_SANDBOX`; tiers 1 and 2 are unaffected.
+
+Prefer allowing user namespaces for the Chromium binary (on Ubuntu, an AppArmor
+profile for its path). `WTM_CHROMIUM_SANDBOX=0` turns the sandbox off; a
+renderer exploit then has every right this process has, so use it only where the
+service account and host are themselves confined.
 
 ## HTTP auth model (`serve_http.py`)
 
@@ -65,53 +130,63 @@ is rejected.
   without a restart** — add a new line, switch the connector URL, remove the
   old line.
 - **Fail closed**: a missing or empty key file means every request is 401.
-- **Rate limit**: per-IP token bucket (real client IP taken from
-  `cf-connecting-ip` behind the tunnel).
+- **Rate limit**: per-IP token bucket, IPv6 by /64. `cf-connecting-ip` is
+  believed only when the connection comes from loopback, where cloudflared runs;
+  otherwise the peer address is used. `x-forwarded-for` is ignored. Any other
+  local process can still choose its own identity.
 - **Log scrubbing**: uvicorn access logging is off and a logging filter
-  rewrites `key=…` to `key=REDACTED`. Note this only controls *our* process —
+  replaces whole query strings with `REDACTED`, because the gate also accepts
+  the parameter name percent-encoded. Note this only controls *our* process —
   **cloudflared can log the query string itself**, so check its logging config
   on the box; the key gate's secrecy depends on it too.
 - **Host/origin protection**: FastMCP's HTTP transport rejects requests whose
-  `Host` isn't allow-listed. `WTM_ALLOWED_HOSTS` must include the tunnel
-  hostname on deploy or every request 400s — the classic "works on localhost,
-  breaks behind the tunnel" trap.
+  `Host` isn't allow-listed (421) or whose `Origin` isn't allowed (403).
+  `WTM_ALLOWED_HOSTS` must include the tunnel hostname on deploy or every
+  request gets a 421 — the classic "works on localhost, breaks behind the
+  tunnel" trap. It needs fastmcp 3.4.3 or later; with an older one the server
+  refuses to start rather than run without the check.
 - **Streaming safety**: the gate is pure ASGI, not Starlette
   `BaseHTTPMiddleware`, which would buffer and break the streamable-HTTP event
-  stream. It forwards `lifespan`/`websocket` scopes untouched — load-bearing,
+  stream. It forwards the `lifespan` scope untouched — load-bearing,
   because FastMCP's session manager raises "task group not initialized" on
-  every request if its lifespan doesn't run.
+  every request if its lifespan doesn't run. WebSocket upgrades are refused.
 
 ## Operational notes (tunables)
 
 | Env var | Default | Effect |
 | --- | --- | --- |
 | `WTM_BROWSER_CONCURRENCY` | `1` | Size of `_fetch_semaphore`. One headless page at a time bounds RAM/CPU on the 2-vCPU box. Tiers 1–2 (httpx) stay concurrent. |
-| `WTM_SSRF_CACHE_TTL` | `60` | Seconds the guard caches a host's allow/deny decision. Higher = fewer DNS lookups but a wider DNS-rebinding window (see residuals). Set `0` to check every request. |
+| `WTM_MAX_BODY_BYTES` | `5242880` | Largest page accepted. Extraction time grows faster than page size. |
+| `WTM_CHROMIUM_SANDBOX` | `1` | `0` turns Chromium's sandbox off (see above). |
+| `WTM_SSRF_CACHE_TTL` | `60` | Seconds the URL guard caches a host's allow/deny decision. The egress proxy does not cache, so this does not weaken it. |
 | `WTM_ALLOWED_HOSTS` | `127.0.0.1,localhost` | Host/origin allowlist. Add the tunnel hostname on deploy. |
 | `WTM_RATE_CAPACITY` / `WTM_RATE_REFILL` | `20` / `0.5` | Token-bucket burst / refill-per-second. |
 
-**`page.route("**/*")` overhead**: routing every subresource through Python
-adds latency on heavy tier-3 pages. If it bites, narrow the route pattern to
-document/navigation requests. The tradeoff: subresource requests to internal
-IPs would then go unguarded — acceptable for content extraction, since
-subresource response bytes are never returned to the caller (only the main
-document is extracted), but it does reopen blind-SSRF probing via subresources.
+**Route-guard overhead**: routing every subresource through Python adds latency
+on heavy tier-3 pages. If it bites, the pattern can be narrowed: the egress proxy
+still refuses internal addresses. Do not assume a subresource response cannot
+reach the caller, though. Page script can write anything it can read into the
+document that is extracted.
+
+**Limit the service's memory in the OS.** See the first residual below.
 
 ## Known residuals (deliberately open)
 
-- **DNS rebinding (TOCTOU)**: the guard resolves and vets a host, but httpx and
-  Chromium re-resolve when they actually connect. A hostile resolver can
-  return a public IP to the guard and an internal IP to the connection. The
-  decision cache widens this window by up to `WTM_SSRF_CACHE_TTL` seconds.
-  *Backstop*: on the deploy box, fetcher egress is forced through the VPN with
-  a fail-closed blackhole, which blackholes most rebinding targets. The gap is
-  loopback and link-local, which don't traverse that routing — and those are
-  caught by this guard *as long as the resolver is honest at vet time*.
-  *To close fully*: pin the connection to the vetted IP — a custom httpx
-  transport, plus Chromium `--host-resolver-rules`. Treat as a separate
-  hardening pass; not done because the VPN backstop covers the routable part.
-- **Exotic IP-literal obfuscation**: integer and hex forms are handled;
-  dotted-octal and other mixed forms are not.
+- **Large request bodies cost memory here.** Playwright passes the body of a
+  page's requests to this process, and we found no option to prevent it. A page
+  that sent a 20 MiB POST used 80 MiB on Linux, released afterwards, and 1.7 GiB
+  on macOS, which the process kept and reused for later pages. *Backstop*: a
+  memory limit on the service, such as systemd's `MemoryMax=`.
+- **Extraction time within the limits.** A page under the size cap can keep an
+  extraction thread busy for longer than the 20 s the caller waits.
+- **The egress proxy accepts any local client.** Another process on the host can
+  use it to reach public addresses, with this process's network identity (on the
+  deploy box, its VPN egress). It refuses internal addresses for them too.
+- **Upstream proxies are not supported.** `HTTP_PROXY` and `HTTPS_PROXY` are
+  ignored: a request handed to another proxy is resolved there, where this
+  process cannot check it.
+- **Public addresses are all allowed**, including this network's own public
+  address, so a router that exposes a service on it is reachable.
 
 ## Packaging & entrypoints
 
@@ -122,5 +197,10 @@ document is extracted), but it does reopen blind-SSRF probing via subresources.
 - Two entrypoints share one `FastMCP` instance:
   - `server.main` → `mcp.run()` (stdio) — local Claude Desktop on the Mac.
   - `serve_http.main` → uvicorn over streamable HTTP — the deploy box.
-- `uvicorn` is only needed by the HTTP entrypoint. Keeping it as an optional
-  extra (`pip install '.[http]'`) lets the stdio/Mac install stay lean.
+- `uvicorn` is only needed by the HTTP entrypoint but is a normal dependency, so
+  both entrypoints work after a plain install.
+- **Releases**: pushing a `v*` tag runs `.github/workflows/publish.yml`. It runs
+  the tests that need no browser, checks that the tag is on `main` and matches
+  every version number, builds with hash-pinned tools, and publishes from a
+  separate job that is the only one able to authenticate to PyPI. Run the
+  browser tests locally before tagging: `pytest -m browser`.

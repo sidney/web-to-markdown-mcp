@@ -85,9 +85,9 @@ The server exposes a single tool:
 |----------------------|--------|----------------------|------------------------------------------------------------------------------------------|
 | `url`                | string | required             | The URL to fetch                                                                         |
 | `wait_until`         | string | `"domcontentloaded"` | When navigation completes: `"load"`, `"domcontentloaded"`, `"networkidle"`, `"commit"`   |
-| `timeout_ms`         | int    | `60000`              | Navigation-step timeout in milliseconds                                                  |
+| `timeout_ms`         | int    | `60000`              | Navigation-step timeout in milliseconds (at most 120000)                                 |
 | `headless`           | bool   | `true`               | `false` uses a visible browser window — slower but clears more bot detection             |
-| `poll_budget_ms`     | int    | `5000`               | Max time after navigation to wait for content stabilization                              |
+| `poll_budget_ms`     | int    | `5000`               | Max time after navigation to wait for content stabilization (at most 30000)              |
 | `poll_interval_ms`   | int    | `250`                | How often to re-attempt extraction during polling                                        |
 
 **Returns** Markdown as a string, or a string beginning with `"ERROR:"` on expected failures (timeout, no extractable content, navigation error).
@@ -116,6 +116,9 @@ fetch_url_as_markdown(url="https://example.com/long-article")
 - **Datacenter IPs.** Cloudflare's harder challenges still block requests from datacenter IPs (Oracle Cloud, AWS, etc.) regardless of browser fingerprint or headed/headless mode. Best results come from running this on a residential connection.
 - **Slow SPA rendering.** For pages that progressively render content over many seconds, bump `poll_budget_ms`. The default returns the most-recent extraction at budget expiry, which on a still-rendering SPA may be partial.
 - **Auth-walled content.** This server uses a clean browser context with no cookies or stored auth. Logged-in pages won't work.
+- **Public addresses only.** URLs that lead to localhost or a private network are refused, including through redirects. `HTTP_PROXY` and `HTTPS_PROXY` are ignored.
+- **Page size.** Pages over 5 MiB are refused. Set `WTM_MAX_BODY_BYTES` to change the limit.
+- **Chromium's sandbox on Linux.** The browser tier runs Chromium with its sandbox on, which cannot start as root, in Docker with its default settings, or on Ubuntu 23.10 or later without an AppArmor profile for Chromium. Setting `WTM_CHROMIUM_SANDBOX=0` turns it off; read [docs/security.md](https://github.com/sidney/web-to-markdown-mcp/blob/main/docs/security.md) first.
 
 ## Comparison with related tools
 
