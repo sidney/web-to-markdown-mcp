@@ -15,10 +15,12 @@ Design notes worth remembering:
     Middleware buffers responses and breaks the streamable-HTTP event
     stream; a pure-ASGI callable that only inspects the request and either
     short-circuits or passes the scope through does not.
-  * It forwards non-http scopes (lifespan, websocket) untouched. That is
-    load-bearing: FastMCP's streamable-HTTP session manager raises
-    "task group not initialized" on every request if its lifespan does not
-    run, and the lifespan only runs if these scopes reach the inner app.
+  * It forwards the lifespan scope untouched. That is load-bearing: FastMCP's
+    streamable-HTTP session manager raises "task group not initialized" on
+    every request if its lifespan does not run, and the lifespan only runs if
+    that scope reaches the inner app. WebSocket scopes are refused: nothing
+    behind the gate speaks WebSocket, and forwarding them would skip the key
+    check and the rate limit.
   * /.well-known/* is answered 404 by the gate itself, BEFORE the key check.
     This is the one deliberate hole in an otherwise fail-closed gate, so it
     is worth understanding rather than trimming. The connector-registration
@@ -53,7 +55,8 @@ Config via environment (all optional except you must create the key file):
   WTM_MCP_PATH       endpoint path          default /mcp
   WTM_KEYFILE        path to key file       default /etc/web-to-markdown/keys
   WTM_ALLOWED_HOSTS  comma list for host/   default 127.0.0.1,localhost
-                     origin protection      (ADD the tunnel hostname on deploy)
+                     origin protection      (ADD the tunnel hostname on deploy,
+                                            or every request gets a 421)
   WTM_RATE_CAPACITY  token-bucket burst     default 20
   WTM_RATE_REFILL    tokens refilled/sec    default 0.5  (~30/min steady)
   WTM_LOG_LEVEL      level for THIS package default INFO  (not uvicorn's)
@@ -66,11 +69,13 @@ from __future__ import annotations
 
 import hmac
 import inspect
+import ipaddress
 import json
 import logging
 import os
 import re
 import time
+from collections import OrderedDict
 from pathlib import Path
 from urllib.parse import parse_qs
 
@@ -114,45 +119,59 @@ def _load_keys() -> frozenset[str]:
 def _key_ok(presented: str) -> bool:
     if not presented:
         return False
-    # constant-time compare against every valid key (avoid timing leaks)
-    return any(hmac.compare_digest(presented, k) for k in _load_keys())
+    # constant-time compare against every valid key (avoid timing leaks).
+    # Compare BYTES: compare_digest raises TypeError on non-ASCII str.
+    p = presented.encode("utf-8", "replace")
+    return any(hmac.compare_digest(p, k.encode("utf-8")) for k in _load_keys())
 
 
 # --- rate limiting (per-IP token bucket, in-process) -----------------------
-_buckets: dict[str, tuple[float, float]] = {}  # identity -> (tokens, last_ts)
+_MAX_BUCKETS = 4096
+_buckets: OrderedDict[str, tuple[float, float]] = OrderedDict()  # identity -> (tokens, last_ts), LRU order
+# Peers whose CF-Connecting-IP header is believed: cloudflared on this host.
+_TRUSTED_PEERS = {"127.0.0.1", "::1"}
 
 
 def _rate_ok(identity: str) -> bool:
     now = time.monotonic()
-    tokens, last = _buckets.get(identity, (RATE_CAPACITY, now))
+    tokens, last = _buckets.pop(identity, (RATE_CAPACITY, now))
     tokens = min(RATE_CAPACITY, tokens + (now - last) * RATE_REFILL)
-    if tokens < 1.0:
-        _buckets[identity] = (tokens, now)
-        return False
-    _buckets[identity] = (tokens - 1.0, now)
-    if len(_buckets) > 4096:  # crude bound against unbounded growth
-        cutoff = now - 3600
-        for k in [k for k, (_, t) in _buckets.items() if t < cutoff]:
-            _buckets.pop(k, None)
-    return True
+    ok = tokens >= 1.0
+    _buckets[identity] = (tokens - 1.0 if ok else tokens, now)   # re-insert = most recent
+    while len(_buckets) > _MAX_BUCKETS:                          # O(1) bound, no scans
+        _buckets.popitem(last=False)
+    return ok
 
 
 def _client_ip(scope) -> str:
-    hdr = {k.decode().lower(): v.decode() for k, v in scope.get("headers", [])}
-    return (hdr.get("cf-connecting-ip")
-            or hdr.get("x-forwarded-for", "").split(",")[0].strip()
-            or (scope.get("client") or ["unknown"])[0])
+    """Rate-limit identity. The socket peer, unless the peer is the local
+    tunnel daemon, in which case its CF-Connecting-IP. IPv6 is keyed by /64."""
+    ident = str((scope.get("client") or ("unknown",))[0])
+    if ident in _TRUSTED_PEERS:
+        for k, v in scope.get("headers", []):
+            if k.lower() == b"cf-connecting-ip":
+                ident = v.decode("latin-1").strip()
+                break
+    try:
+        ip = ipaddress.ip_address(ident)
+    except ValueError:
+        return ident[:64]
+    if ip.version == 6:
+        return str(ipaddress.ip_network((ip, 64), strict=False).network_address) + "/64"
+    return str(ip)
 
 
 # --- log scrubbing: never let ?key=... survive into a log line -------------
-_KEY_RE = re.compile(r"([?&]key=)[^&\s]+")
+# The whole query string goes, not just key=: the gate accepts the parameter
+# name percent-encoded (?%6Bey=...), which a name-matching pattern misses.
+_KEY_RE = re.compile(r"(\?)[^\s\"']+")
 
 
 class _ScrubKeyFilter(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
-        if isinstance(record.msg, str) and "key=" in record.msg:
+        if isinstance(record.msg, str) and "?" in record.msg:
             record.msg = _KEY_RE.sub(r"\1REDACTED", record.msg)
-        if record.args:
+        if isinstance(record.args, tuple):
             record.args = tuple(
                 _KEY_RE.sub(r"\1REDACTED", a) if isinstance(a, str) else a
                 for a in record.args
@@ -223,9 +242,15 @@ class Gate:
         self.app = app
 
     async def __call__(self, scope, receive, send):
-        if scope["type"] != "http":
-            # lifespan / websocket: forward untouched (see module docstring)
+        if scope["type"] == "lifespan":
+            # Load-bearing: FastMCP's session manager needs its lifespan.
             return await self.app(scope, receive, send)
+        if scope["type"] != "http":
+            # websocket (or anything else): nothing behind the gate speaks it.
+            # Refuse here rather than forward an unauthenticated, unmetered scope.
+            if scope["type"] == "websocket":
+                await send({"type": "websocket.close", "code": 1008})
+            return
         if not _rate_ok(_client_ip(scope)):
             return await _send_json(send, 429, {"error": "rate limited"})
         # AFTER the rate limiter, BEFORE the key gate. After, because an
@@ -239,26 +264,26 @@ class Gate:
             # so without this there is no evidence a probe ever arrived, and
             # "did the request reach the server at all" is the first question
             # when registration fails. These fire only during registration.
-            logger.info("discovery probe %s -> 404 (no OAuth on this server)", path)
+            logger.info("discovery probe %r -> 404 (no OAuth on this server)", path[:200])
             return await _send_json(send, 404, {"error": "not found"})
         key = parse_qs(scope.get("query_string", b"").decode("latin-1")).get("key", [""])[0]
         if not _key_ok(key):
-            logger.warning("rejected %s (bad/missing key)", scope.get("path", "?"))
+            logger.warning("rejected %r (bad/missing key)", scope.get("path", "?")[:200])
             return await _send_json(send, 401, {"error": "unauthorized"})
         return await self.app(scope, receive, send)
 
 
 # --- app construction (version-robust kwarg filtering) ---------------------
 def _build_app():
-    want = dict(path=MCP_PATH, stateless_http=True,
-                allowed_hosts=ALLOWED_HOSTS, transport="http")
+    want = dict(path=MCP_PATH, stateless_http=True, transport="http",
+                host_origin_protection=True, allowed_hosts=ALLOWED_HOSTS)
     params = inspect.signature(mcp.http_app).parameters
-    kwargs = {k: v for k, v in want.items() if k in params}
-    dropped = [k for k in want if k not in params]
-    if dropped:
-        logger.warning("fastmcp.http_app does not support %s on this version; "
-                       "upgrade fastmcp if host/origin protection is needed", dropped)
-    return Gate(mcp.http_app(**kwargs))
+    missing = [k for k in want if k not in params]
+    if missing:
+        # Fail closed: a version without these silently serves with no
+        # Host/Origin check, which docs/security.md promises.
+        raise SystemExit(f"installed fastmcp lacks http_app({', '.join(missing)}); upgrade fastmcp")
+    return Gate(mcp.http_app(**want))
 
 
 def main() -> None:
@@ -268,8 +293,10 @@ def main() -> None:
                        "you create it (one key per line)", KEYFILE)
     logger.info("serving MCP on http://%s:%s%s (allowed_hosts=%s)",
                 HOST, PORT, MCP_PATH, ALLOWED_HOSTS)
+    # proxy_headers=False: scope["client"] must be the real socket peer, because
+    # _client_ip decides from it whether CF-Connecting-IP can be believed.
     uvicorn.run(_build_app(), host=HOST, port=PORT,
-                log_level="info", access_log=False)
+                log_level="info", access_log=False, proxy_headers=False)
 
 
 if __name__ == "__main__":

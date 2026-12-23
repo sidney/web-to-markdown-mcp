@@ -28,9 +28,9 @@ classifiers = [
     "Topic :: Internet :: WWW/HTTP",
 ]
 dependencies = [
-    "fastmcp>=0.2.0",
+    "fastmcp>=3.4.3",
     "httpx>=0.27.0",
-    "patchright>=1.40.0",
+    "patchright>=1.58.0",
     "trafilatura>=1.12.0",
     "uvicorn>=0.30",
 ]
@@ -54,6 +54,7 @@ dev = [
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]
+markers = ["browser: needs an installed Chromium"]
 
 [build-system]
 requires = ["hatchling"]

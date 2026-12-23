@@ -22,31 +22,31 @@ def _time_mock(*monotonic_values):
 async def test_returns_on_first_stable_pair():
     """Two consecutive identical extractions trigger immediate return."""
     page = AsyncMock()
-    page.content.return_value = "<html><body><p>content</p></body></html>"
+    page.evaluate.return_value = "<html><body><p>content</p></body></html>"
 
     with patch("trafilatura.extract", side_effect=["Hello", "Hello"]):
         result = await _poll_until_stable(page, "https://example.com/", budget_ms=5000, interval_ms=1)
 
     assert result == "Hello"
-    assert page.content.call_count == 2
+    assert page.evaluate.call_count == 2
 
 
 async def test_keeps_polling_while_content_changes():
     """Content changes across polls; returns only when stable."""
     page = AsyncMock()
-    page.content.return_value = "<html></html>"
+    page.evaluate.return_value = "<html></html>"
 
     with patch("trafilatura.extract", side_effect=["Hello", "Hello World", "Hello World"]):
         result = await _poll_until_stable(page, "https://example.com/", budget_ms=5000, interval_ms=1)
 
     assert result == "Hello World"
-    assert page.content.call_count == 3
+    assert page.evaluate.call_count == 3
 
 
 async def test_returns_none_when_budget_exhausted_no_content():
     """Budget expires with every poll returning None."""
     page = AsyncMock()
-    page.content.return_value = "<html></html>"
+    page.evaluate.return_value = "<html></html>"
 
     # monotonic calls: [set deadline, check after first poll]
     with patch("web_to_markdown_mcp.server.time", _time_mock(0.0, 1.0)):
@@ -59,7 +59,7 @@ async def test_returns_none_when_budget_exhausted_no_content():
 async def test_returns_last_content_when_budget_exhausted():
     """Budget expires while content is still changing; returns last extraction."""
     page = AsyncMock()
-    page.content.return_value = "<html></html>"
+    page.evaluate.return_value = "<html></html>"
 
     # monotonic calls: [set deadline, check after poll 1 (not expired), check after poll 2 (expired)]
     with patch("web_to_markdown_mcp.server.time", _time_mock(0.0, 0.0, 1.0)):
@@ -72,10 +72,10 @@ async def test_returns_last_content_when_budget_exhausted():
 async def test_resolves_after_challenge_clears():
     """None polls (bot challenge in progress) followed by stable content returns that content."""
     page = AsyncMock()
-    page.content.return_value = "<html></html>"
+    page.evaluate.return_value = "<html></html>"
 
     with patch("trafilatura.extract", side_effect=[None, "Real content", "Real content"]):
         result = await _poll_until_stable(page, "https://example.com/", budget_ms=5000, interval_ms=1)
 
     assert result == "Real content"
-    assert page.content.call_count == 3
+    assert page.evaluate.call_count == 3
