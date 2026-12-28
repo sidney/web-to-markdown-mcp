@@ -13,6 +13,7 @@ import logging
 import socket
 import socketserver
 import threading
+import time
 from unittest.mock import AsyncMock
 from urllib.parse import urlsplit
 
@@ -157,7 +158,163 @@ async def test_proxy_remembers_a_bounded_number_of_refusals():
         await proxy.close()
 
 
+async def test_proxy_forwards_what_the_client_sent_before_the_connection_was_up():
+    async def echo(r, w):
+        w.write(await r.readexactly(5))
+        await w.drain()
+        w.close()
+
+    srv = await asyncio.start_server(echo, "127.0.0.1", 0)
+    port = srv.sockets[0].getsockname()[1]
+    proxy = PinningProxy(vet=lambda ip, p: None)
+    await proxy.start()
+    try:
+        rd, wr = await asyncio.open_connection("127.0.0.1", proxy.port)
+        wr.write(f"CONNECT 127.0.0.1:{port} HTTP/1.1\r\n\r\nhello".encode())
+        assert (await asyncio.wait_for(rd.read(), 5)).endswith(b"\r\n\r\nhello")
+        wr.close()
+    finally:
+        await proxy.close()
+        srv.close()
+
+
+# --- slow DNS ---------------------------------------------------------------
+@pytest.fixture
+def slow_dns(monkeypatch):
+    """Names under .slow.test never resolve while the test runs. Yields the
+    names whose lookup has started."""
+    started, release, real = [], threading.Event(), socket.getaddrinfo
+
+    def fake(host, *a, **kw):
+        if str(host).endswith(".slow.test"):
+            started.append(host)
+            release.wait(60)
+            raise socket.gaierror("timed out")
+        return real(host, *a, **kw)
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake)
+    yield started
+    release.set()
+
+
+async def _connect_request(proxy, host):
+    rd, wr = await asyncio.open_connection("127.0.0.1", proxy.port)
+    wr.write(f"CONNECT {host}:1 HTTP/1.1\r\n\r\n".encode())
+    return rd, wr
+
+
+async def test_lookups_queued_by_a_client_that_left_are_dropped(slow_dns):
+    proxy = PinningProxy()
+    await proxy.start()
+    try:
+        threads = proxy._pool._max_workers
+        clients = [(await _connect_request(proxy, f"h{i}.slow.test"))[1] for i in range(threads * 4)]
+        while len(slow_dns) < threads:
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0.2)
+        assert proxy._pool._work_queue.qsize() == threads * 3
+        for wr in clients:
+            wr.close()
+        await asyncio.sleep(0.2)
+        # What is left in the queue is cancelled: it runs nothing when a thread is free.
+        left = [proxy._pool._work_queue.get_nowait() for _ in range(threads * 3)]
+        assert all(item.future.cancelled() for item in left)
+    finally:
+        await proxy.close()
+
+
+async def test_slow_names_in_a_page_do_not_delay_the_httpx_tier(slow_dns, monkeypatch):
+    monkeypatch.setattr(S, "_proxies", {})
+    try:
+        browser, http_ = await S._get_proxy("browser"), await S._get_proxy("http")
+        for i in range(60):
+            await _connect_request(browser, f"h{i}.slow.test")
+        while not slow_dns:
+            await asyncio.sleep(0.01)
+        rd, wr = await _connect_request(http_, "localhost")
+        assert b" 403 " in await asyncio.wait_for(rd.readline(), 5)
+        wr.close()
+        with pytest.raises(SSRFError, match="loopback"):         # the guard on the tool input
+            await asyncio.wait_for(assert_url_allowed("http://localhost/"), 5)
+    finally:
+        for p in S._proxies.values():
+            await p.close()
+
+
+# --- several addresses ------------------------------------------------------
+@pytest.mark.parametrize("first", ["never answers", "fails at once"])
+async def test_an_address_that_does_not_answer_does_not_stall_the_fetch(monkeypatch, first):
+    srv = _serve(lambda h: _send(h, "# Title", "text/markdown"))
+    port = srv.server_address[1]
+    real_lookup, real_open, dialled = socket.getaddrinfo, asyncio.open_connection, []
+
+    def lookup(host, p, *a, **kw):
+        if host != "dual.wtm-test.example":
+            return real_lookup(host, p, *a, **kw)
+        v6 = [(socket.AF_INET6, socket.SOCK_STREAM, 6, "", (f"2606:4700::{i}", p, 0, 0)) for i in range(1, 9)]
+        return v6 + [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", p))]
+
+    async def open_connection(host=None, p=None, **kw):
+        if p == port:
+            dialled.append(host)
+        if str(host).startswith("2606:"):
+            if first == "fails at once":
+                raise OSError("no route")
+            await asyncio.sleep(3600)
+        return await real_open(host, p, **kw)
+
+    monkeypatch.setattr(socket, "getaddrinfo", lookup)
+    monkeypatch.setattr(asyncio, "open_connection", open_connection)
+    monkeypatch.setattr(S, "assert_url_allowed", AsyncMock())
+    proxy = PinningProxy(vet=lambda ip, p: None)
+    await proxy.start()
+    monkeypatch.setattr(S, "_proxies", {"http": proxy})
+    try:
+        t = time.monotonic()
+        assert await S._try_http(f"http://dual.wtm-test.example:{port}/") == "# Title"
+        assert time.monotonic() - t < 3
+        assert dialled[:2] == ["2606:4700::1", "127.0.0.1"]     # families alternate
+    finally:
+        await proxy.close()
+        srv.shutdown()
+
+
+async def test_one_disallowed_address_stops_every_connection(monkeypatch):
+    def lookup(host, p, *a, **kw):
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, p)) for ip in ("93.184.216.34", "10.0.0.1")]
+
+    proxy = PinningProxy()
+    monkeypatch.setattr(socket, "getaddrinfo", lookup)
+    monkeypatch.setattr(proxy, "_connect", AsyncMock())
+    with pytest.raises(Exception, match="10.0.0.1 is private"):
+        await proxy._dial("mixed.wtm-test.example", 80)
+    proxy._connect.assert_not_called()
+    await proxy.close()
+
+
 # --- limits -----------------------------------------------------------------
+@pytest.mark.parametrize("declared,body,expected", [
+    ("punycode", b"a" * 200_000 + b"-" + b"a" * 200_000, None),   # froze the server for 3 s; 5 MiB, for minutes
+    ("Punycode", b"abc-def", "abc-def"),
+    ("idna", b"xn--zca", "xn--zca"),
+    ("unicode_escape", rb"\x41", r"\x41"),
+    ("no-such-charset", "\u00e9".encode(), "\u00e9"),
+    ("windows-1252", b"\x93hi\x94", "\u201chi\u201d"),
+    ("Shift_JIS", "\u65e5\u672c".encode("shift_jis"), "\u65e5\u672c"),
+    ("gb18030", "\u4e2d\u6587".encode("gb18030"), "\u4e2d\u6587"),
+])
+async def test_only_document_encodings_are_decoded(monkeypatch, declared, body, expected):
+    monkeypatch.setattr(S, "assert_url_allowed", AsyncMock())
+    with respx.mock:
+        respx.get("https://example.com/").mock(return_value=httpx.Response(
+            200, content=body, headers={"content-type": f"text/markdown; charset={declared}"}))
+        async with httpx.AsyncClient() as c:
+            t = time.monotonic()
+            _, text = await S._guarded_get(c, "https://example.com/")
+    assert text == (body.decode() if expected is None else expected)
+    assert time.monotonic() - t < 1
+
+
 @pytest.mark.parametrize("encoding,accepted", [
     ("gzip", True), ("gzip, gzip", False), ("br", False), ("zstd", False)])
 async def test_httpx_tier_decodes_one_layer_of_gzip_only(monkeypatch, encoding, accepted):
@@ -220,7 +377,7 @@ async def test_httpx_tier_caps_decoded_body():
 
 
 async def test_extraction_does_not_block_the_event_loop(monkeypatch):
-    import time, trafilatura
+    import trafilatura
     monkeypatch.setattr(trafilatura, "extract", lambda *a, **k: time.sleep(0.6) or "x")
     worst, stop = [0.0], False
 
@@ -362,15 +519,15 @@ async def arena():
     A = a.server_address[1]
     real = S.assert_url_allowed
 
-    async def guard(url):
+    async def guard(url, pool=None):
         if urlsplit(url).port != A:
-            await real(url)
+            await real(url, pool)
 
     S.assert_url_allowed = guard
-    old_proxy = getattr(S, "_proxy", None)
+    old_proxies = S._proxies
     proxy = PinningProxy(vet=lambda ip, port: None if port == A else reason_disallowed(ip))
     await proxy.start()
-    S._proxy = proxy
+    S._proxies = {"http": proxy, "browser": proxy}
     old_browser, S._headless_browser = S._headless_browser, None   # relaunch with this proxy
     try:
         yield dict(A=A, B=B, U=U, hits=hits, payloads=payloads, us=us, udp=udp)
@@ -378,7 +535,7 @@ async def arena():
         S.assert_url_allowed = real
         if S._headless_browser is not None:
             await S._headless_browser.close()
-        S._headless_browser, S._proxy = old_browser, old_proxy
+        S._headless_browser, S._proxies = old_browser, old_proxies
         await proxy.close()
         a.shutdown(); b.shutdown(); us.close()
 
@@ -435,3 +592,21 @@ async def test_unresponsive_page_releases_the_browser_slot(arena, monkeypatch):
     assert r.startswith("ERROR")
     arena["payloads"]["/p"] = ""
     assert "public" in await _fetch(f"http://127.0.0.1:{arena['A']}/p")
+
+
+@pytest.mark.browser
+async def test_slow_names_in_one_page_do_not_delay_the_next(arena, slow_dns):
+    A = arena["A"]
+    # Images go through the URL guard; WebSockets reach the egress proxy directly.
+    arena["payloads"]["/slow"] = (
+        "<script>for(let i=0;i<200;i++){new Image().src=`http://i${i}.slow.test/`}"
+        "for(let i=0;i<200;i++){try{new WebSocket(`ws://w${i}.slow.test/`)}catch(e){}}</script>")
+    arena["payloads"]["/next"] = "<img src='http://localhost:1/x'>"
+    assert "public" in await _fetch(f"http://127.0.0.1:{A}/slow")
+    assert any(n.startswith("i") for n in slow_dns) and any(n.startswith("w") for n in slow_dns)
+    await asyncio.sleep(0.5)
+    started = len(slow_dns)
+    t = time.monotonic()
+    assert "public" in await _fetch(f"http://127.0.0.1:{A}/next")
+    assert time.monotonic() - t < 10
+    assert len(slow_dns) == started          # nothing from the first page is still being looked up

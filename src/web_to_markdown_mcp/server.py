@@ -9,6 +9,7 @@ bot-protected pages where tiers 1 and 2 yield nothing.
 from __future__ import annotations
 
 import asyncio
+import codecs
 import logging
 import os
 import time
@@ -31,7 +32,7 @@ from patchright.async_api import (
 # Running server.py as a loose script (rather than via the installed package)
 # breaks this import; use the package entrypoints (main / serve_http:main).
 # See docs/security.md, "Packaging & entrypoints".
-from ._egress import PinningProxy
+from ._egress import PinningProxy, new_lookup_pool
 from ._ssrf import SSRFError, assert_url_allowed
 
 logger = logging.getLogger(__name__)
@@ -57,6 +58,18 @@ _MAX_BODY_BYTES = int(os.environ.get("WTM_MAX_BODY_BYTES", str(5 * 1024 * 1024))
 # ("gzip, gzip") multiply it and brotli/zstd have no such bound, so those are
 # never decoded here; the browser tier can still try the page.
 _DECODABLE = {"", "identity", "gzip", "deflate"}
+# Encodings a page may declare: the ones browsers support. Others are read as
+# UTF-8. Python also has codecs that are not for documents, and one of them,
+# punycode, takes time quadratic in the input: a 5 MiB page declaring it froze
+# the event loop for over 4 minutes. A codec runs in C and holds the GIL, so no
+# deadline or thread helps. The slowest of these takes 0.3 s on hostile input.
+_CHARSETS = {codecs.lookup(name).name for name in (
+    "ascii utf-8 utf-8-sig utf-16 utf-16-le utf-16-be "
+    "iso-8859-1 iso-8859-2 iso-8859-3 iso-8859-4 iso-8859-5 iso-8859-6 iso-8859-7 iso-8859-8 "
+    "iso-8859-9 iso-8859-10 iso-8859-11 iso-8859-13 iso-8859-14 iso-8859-15 iso-8859-16 "
+    "cp1250 cp1251 cp1252 cp1253 cp1254 cp1255 cp1256 cp1257 cp1258 cp874 tis-620 cp866 "
+    "koi8-r koi8-u mac-roman mac-cyrillic "
+    "gb2312 gbk gb18030 big5 cp950 big5hkscs euc-jp iso-2022-jp shift_jis cp932 euc-kr cp949").split()}
 _HTTP_DEADLINE = 20.0          # whole httpx tier, all hops (httpx timeouts are per read)
 _EXTRACT_TIMEOUT = 20.0        # one trafilatura run
 _MAX_TIMEOUT_MS = 120_000
@@ -71,26 +84,26 @@ _CHROMIUM_SANDBOX = os.environ.get("WTM_CHROMIUM_SANDBOX", "1") != "0"
 _BROWSER_CONCURRENCY = int(os.environ.get("WTM_BROWSER_CONCURRENCY", "1"))
 _fetch_semaphore = asyncio.Semaphore(_BROWSER_CONCURRENCY)
 
-# Extraction gets its own threads. DNS lookups (guard and egress proxy) run in
-# the default pool, and a few slow pages must not be able to occupy all of it.
+# Extraction gets its own threads, so a few slow pages cannot hold up anything
+# else that uses the default pool. DNS lookups have theirs in _egress.py.
 _extract_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="wtm-extract")
 
 _playwright_instance = None
 _headless_browser: Browser | None = None
 _browser_lock = asyncio.Lock()
-_proxy: PinningProxy | None = None
+_proxies: dict[str, PinningProxy] = {}
 _proxy_lock = asyncio.Lock()
 
 
-async def _get_proxy() -> PinningProxy:
-    """The one egress point for httpx and Chromium (see _egress.py)."""
-    global _proxy
+async def _get_proxy(tier: Literal["http", "browser"]) -> PinningProxy:
+    """The one egress point for httpx or for Chromium (see _egress.py). They get
+    one each so that a page's slow DNS names cannot hold up the httpx tier."""
     async with _proxy_lock:
-        if _proxy is None:
+        if tier not in _proxies:
             p = PinningProxy()
             await p.start()
-            _proxy = p
-    return _proxy
+            _proxies[tier] = p
+    return _proxies[tier]
 
 
 def _launch_options(proxy: PinningProxy, headless: bool) -> dict:
@@ -116,11 +129,11 @@ async def _get_headless_browser() -> Browser:
                     pass
             _playwright_instance = await async_playwright().start()
             _headless_browser = await _playwright_instance.chromium.launch(
-                **_launch_options(await _get_proxy(), True))
+                **_launch_options(await _get_proxy("browser"), True))
     return _headless_browser
 
 
-async def _guard_route(route) -> None:
+async def _guard_route(route, pool=None) -> None:
     """Abort any browser request whose target is a disallowed address.
 
     Defence in depth only: the egress proxy (_egress.py) is the control.
@@ -136,8 +149,8 @@ async def _guard_route(route) -> None:
     try:
         url = route.request.url
         if urlsplit(url).scheme.lower() in ("http", "https"):
-            await assert_url_allowed(url)
-    except Exception:
+            await assert_url_allowed(url, pool)
+    except (Exception, asyncio.CancelledError):    # cancelled: _drive has closed the pool
         try:
             await route.abort()
         except Exception:
@@ -149,7 +162,7 @@ async def _guard_route(route) -> None:
 @asynccontextmanager
 async def _lifespan(server: FastMCP):
     yield
-    global _playwright_instance, _headless_browser, _proxy
+    global _playwright_instance, _headless_browser
     if _headless_browser is not None:
         try:
             await _headless_browser.close()
@@ -160,9 +173,8 @@ async def _lifespan(server: FastMCP):
             await _playwright_instance.stop()
         except Exception:
             pass
-    if _proxy is not None:
-        await _proxy.close()
-        _proxy = None
+    while _proxies:
+        await _proxies.popitem()[1].close()
 
 
 mcp = FastMCP("web-to-markdown", lifespan=_lifespan)
@@ -306,7 +318,7 @@ async def _browser_fetch(
                 await context.close()
         else:
             async with async_playwright() as p:
-                browser = await p.chromium.launch(**_launch_options(await _get_proxy(), False))
+                browser = await p.chromium.launch(**_launch_options(await _get_proxy("browser"), False))
                 try:
                     context = await browser.new_context(accept_downloads=False, service_workers="block")
                     return await asyncio.wait_for(
@@ -315,14 +327,26 @@ async def _browser_fetch(
                 finally:
                     await browser.close()
     finally:
+        if "browser" in _proxies:
+            _proxies["browser"].renew_lookup_threads()
         _fetch_semaphore.release()
 
 
 async def _drive(context, url, wait_until, timeout_ms, poll_budget_ms, poll_interval_ms) -> str | None:
-    await context.route("**/*", _guard_route)   # context-level: popups too
-    page = await context.new_page()
-    await page.goto(url, wait_until=wait_until, timeout=timeout_ms)
-    return await _poll_until_stable(page, url, poll_budget_ms, poll_interval_ms)
+    # This page's lookups get their own threads. Closing the pool drops the ones
+    # still queued, so names that never resolve cannot delay the next fetch.
+    pool = new_lookup_pool()
+
+    async def guard(route):
+        await _guard_route(route, pool)
+
+    try:
+        await context.route("**/*", guard)   # context-level: popups too
+        page = await context.new_page()
+        await page.goto(url, wait_until=wait_until, timeout=timeout_ms)
+        return await _poll_until_stable(page, url, poll_budget_ms, poll_interval_ms)
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
 
 
 class _TooLarge(Exception):
@@ -365,6 +389,15 @@ async def _extract(html: str, url: str) -> str | None:
         _EXTRACT_TIMEOUT)
 
 
+def _page_charset(r: httpx.Response) -> str:
+    """The encoding the response declares, if it is one we decode, else UTF-8."""
+    try:
+        name = codecs.lookup(r.charset_encoding or "utf-8").name
+    except (LookupError, ValueError):       # unknown, or not a possible name
+        return "utf-8"
+    return name if name in _CHARSETS else "utf-8"
+
+
 async def _guarded_get(client: httpx.AsyncClient, url: str) -> tuple[httpx.Response, str]:
     """GET with manual, SSRF-guarded redirect following.
 
@@ -395,7 +428,7 @@ async def _guarded_get(client: httpx.AsyncClient, url: str) -> tuple[httpx.Respo
                 body += chunk
                 if len(body) > _MAX_BODY_BYTES:
                     raise _TooLarge(f"response larger than {_MAX_BODY_BYTES} bytes")
-            return r, bytes(body).decode(r.encoding or "utf-8", errors="replace")
+            return r, bytes(body).decode(_page_charset(r), errors="replace")
     raise SSRFError(f"too many redirects following {url}")
 
 
@@ -416,7 +449,7 @@ async def _try_http(url: str) -> str | None:
     browser tier is tried.
     """
     try:
-        proxy = await _get_proxy()
+        proxy = await _get_proxy("http")
         async with httpx.AsyncClient(
             follow_redirects=False,
             trust_env=False,

@@ -42,9 +42,11 @@ The main controls:
 ### The egress proxy is the control
 
 `_egress.PinningProxy` is a small forward proxy on a random loopback port. httpx
-and Chromium are both configured to send everything through it. For each
-connection it resolves the host once, classifies every address it got, and
-connects to the vetted address itself.
+and Chromium are each configured to send everything through one (they have one
+each, for the reason given under "Slow DNS" below). For each connection it
+resolves the host once, classifies every address it got, and connects to a vetted
+address itself. If there are several it tries the next after 0.25 s, alternating
+IPv6 and IPv4, so one that never answers does not use up the fetch's time.
 
 The decision is made on the address actually dialled, so it does not depend on
 how a URL was spelled, which parser read it, what triggered the request, or
@@ -96,6 +98,7 @@ Constants in `server.py`. Tool arguments are clamped and cannot raise them.
 | --- | --- | --- |
 | Page size, after decompression and for the rendered page | 5 MiB (`WTM_MAX_BODY_BYTES`) | Bounds memory and extraction time. The largest real page measured was 4.1 MiB. |
 | Accepted content encodings (httpx tier) | one layer of gzip or deflate | A 2 KiB `gzip, gzip` response used 3 GiB of memory. |
+| Accepted charsets (httpx tier) | those browsers support (`_CHARSETS`); others are read as UTF-8 | Python's `punycode` codec takes quadratic time: a 5 MiB page declaring it froze the server for over 4 minutes. |
 | Whole httpx tier, all redirects | 20 s | httpx's own timeout is per read. |
 | One extraction | 20 s | |
 | `timeout_ms` / `poll_budget_ms` | at most 120 s / 30 s | One call cannot hold the browser for longer. |
@@ -103,9 +106,18 @@ Constants in `server.py`. Tool arguments are clamped and cannot raise them.
 | Waiting for the browser slot | 30 s | |
 
 - **Extraction runs in its own threads.** On the event loop, one 8 MiB page
-  stopped the whole server for 41 s. The pool is separate from the default one
-  so that slow pages cannot delay DNS lookups. A timed-out extraction keeps its
-  thread until it finishes.
+  stopped the whole server for 41 s. A timed-out extraction keeps its thread
+  until it finishes.
+- **A deadline cannot interrupt a decoder.** Decoding runs in C on the event loop
+  and holds the GIL, so moving it to a thread would not help either. Time a codec
+  on hostile input before adding it to `_CHARSETS`.
+- **Slow DNS is kept to the page that caused it.** A lookup holds a thread until
+  the resolver gives up, and nothing can interrupt it. If a page's lookups shared
+  threads with other fetches, a page naming many hosts that never resolve would
+  stop them all. So the httpx tier and the browser use separate proxies with
+  separate threads; the URL guard's lookups for a page, and the browser's proxy,
+  get new threads for each fetch; and lookups still queued are dropped when the
+  page goes away. Do not move any of these to the default thread pool.
 - **The size of a rendered page is checked inside the browser** (`_page_html`).
   Do not replace it with `page.content()`, which copies the document into this
   process first: on macOS a 100 MiB page used 6.7 GiB here.
@@ -177,6 +189,8 @@ document that is extracted.
   that sent a 20 MiB POST used 80 MiB on Linux, released afterwards, and 1.7 GiB
   on macOS, which the process kept and reused for later pages. *Backstop*: a
   memory limit on the service, such as systemd's `MemoryMax=`.
+- **Lookups already running outlive the page.** Up to 32 threads from one page can
+  stay until the resolver gives up on them. They are idle and delay nothing else.
 - **Extraction time within the limits.** A page under the size cap can keep an
   extraction thread busy for longer than the 20 s the caller waits.
 - **The egress proxy accepts any local client.** Another process on the host can

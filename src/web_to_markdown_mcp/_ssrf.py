@@ -20,14 +20,13 @@ resulting address is classified.
 """
 from __future__ import annotations
 
-import asyncio
 import ipaddress
 import os
 import socket
 import time
 from urllib.parse import urlsplit
 
-from ._egress import reason_disallowed
+from ._egress import reason_disallowed, resolve
 
 CACHE_TTL = float(os.environ.get("WTM_SSRF_CACHE_TTL", "60"))
 _ALLOWED_SCHEMES = {"http", "https"}
@@ -57,7 +56,7 @@ def _as_literal_ip(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address |
         return None
 
 
-async def _resolve_reason(host: str, scheme: str, port: int) -> str | None:
+async def _resolve_reason(host: str, port: int, pool) -> str | None:
     """Return a blocked-class reason for host, or None if all resolved
     addresses are allowed. Cached for CACHE_TTL seconds."""
     key = (host, port)
@@ -77,18 +76,17 @@ async def _resolve_reason(host: str, scheme: str, port: int) -> str | None:
         _cache[key] = (now + CACHE_TTL, reason)
         return reason
 
-    loop = asyncio.get_running_loop()
     try:
-        infos = await loop.getaddrinfo(host, port, proto=socket.IPPROTO_TCP)
+        ips = await resolve(host, port, pool)
     except (socket.gaierror, UnicodeError) as exc:
         # Don't cache resolution failures; they're often transient.
         raise SSRFError(f"cannot resolve {host}: {exc}") from exc
 
     reason: str | None = None
-    if not infos:
+    if not ips:
         reason = "unresolvable"
-    for info in infos:
-        r = _reason_disallowed(ipaddress.ip_address(info[4][0].split("%", 1)[0]))
+    for ip in ips:
+        r = _reason_disallowed(ip)
         if r:
             reason = r  # reject if ANY resolved address is blocked
             break
@@ -96,9 +94,10 @@ async def _resolve_reason(host: str, scheme: str, port: int) -> str | None:
     return reason
 
 
-async def assert_url_allowed(url: str) -> None:
+async def assert_url_allowed(url: str, pool=None) -> None:
     """Raise SSRFError unless url is an http(s) URL whose host resolves
-    entirely to public addresses. Safe to call on every hop / subresource."""
+    entirely to public addresses. Safe to call on every hop / subresource.
+    pool is the thread pool for the lookup (see _egress._lookup_pool)."""
     try:
         parts = urlsplit(url)
         scheme = parts.scheme.lower()
@@ -116,6 +115,6 @@ async def assert_url_allowed(url: str) -> None:
         # The stdlib resolver (IDNA 2003) and httpx/Chromium (IDNA 2008 / UTS 46)
         # map some names differently. Callers canonicalise first (server.py).
         raise SSRFError("non-ASCII host; canonicalise the URL before vetting")
-    reason = await _resolve_reason(host, scheme, port)
+    reason = await _resolve_reason(host, port, pool)
     if reason:
         raise SSRFError(f"{host} maps to a {reason} address")

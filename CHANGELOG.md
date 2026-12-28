@@ -9,6 +9,7 @@ Versions 0.5.0 to 0.6.0 have no protection against server-side request forgery (
 - SSRF guard (`_ssrf.py`) on the tool input, on every httpx redirect hop, and on the browser requests Chromium lets us intercept. Only `http` and `https` URLs are accepted.
 - Chromium runs with its sandbox on.
 - Limits on page size (5 MiB), on decompression, and on the total time of each fetch, so one page cannot freeze the server or hold the browser. Text extraction no longer runs on the event loop.
+- A page can no longer freeze the server by declaring a `punycode` charset, or hold up other fetches by naming many hosts whose DNS never answers. Only charsets that browsers support are decoded; others are read as UTF-8.
 - The release workflow publishes from a separate job, uses pinned actions and build tools, and refuses a tag that is not on `main` or does not match the package version.
 
 ### Added
@@ -21,6 +22,7 @@ Versions 0.5.0 to 0.6.0 have no protection against server-side request forgery (
 - Pages over 5 MiB are refused. `WTM_MAX_BODY_BYTES` changes the limit.
 - On Linux, browser-tier fetches fail where Chromium's sandbox cannot start: as root, in Docker with its default settings, and on Ubuntu 23.10 or later without an AppArmor profile for Chromium. `WTM_CHROMIUM_SANDBOX=0` turns the sandbox off; see `docs/security.md` first.
 - `HTTP_PROXY` and `HTTPS_PROXY` are ignored.
+- If a site has several addresses, the next one is tried after 0.25 s, so a broken IPv6 route no longer makes a fetch fail or stall.
 - `timeout_ms` is limited to 120000 and `poll_budget_ms` to 30000.
 - Requires fastmcp 3.4.3 and patchright 1.58.0 or later.
 - httpx fast-path now uses `follow_redirects=False` with a manual, per-hop guarded redirect loop.

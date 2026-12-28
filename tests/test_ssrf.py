@@ -2,7 +2,7 @@
 
 These exercise the classifier and the resolve-and-check path without real
 outbound DNS where it matters: literal-IP and scheme cases need no DNS, and
-hostname cases patch the running loop's getaddrinfo so the tests are
+hostname cases patch socket.getaddrinfo so the tests are
 deterministic and offline. The one real-DNS case ("localhost") resolves
 locally to loopback and so is safe and stable.
 
@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import socket
 from unittest.mock import patch
 
 import pytest
@@ -36,12 +37,10 @@ def _run(coro):
 
 async def _check_with_resolver(url: str, ips: list[str]) -> None:
     """Run assert_url_allowed with getaddrinfo mocked to return `ips`."""
-    loop = asyncio.get_running_loop()
-
-    async def fake_getaddrinfo(host, port, **kwargs):
+    def fake_getaddrinfo(host, port, *args, **kwargs):
         return [(2, 1, 6, "", (ip, port)) for ip in ips]
 
-    with patch.object(loop, "getaddrinfo", fake_getaddrinfo):
+    with patch.object(socket, "getaddrinfo", fake_getaddrinfo):
         await assert_url_allowed(url)
 
 
@@ -136,13 +135,11 @@ def test_decision_is_cached_within_ttl():
     calls = {"n": 0}
 
     async def go():
-        loop = asyncio.get_running_loop()
-
-        async def counting(host, port, **kwargs):
+        def counting(host, port, *args, **kwargs):
             calls["n"] += 1
             return [(2, 1, 6, "", ("8.8.8.8", port))]
 
-        with patch.object(loop, "getaddrinfo", counting):
+        with patch.object(socket, "getaddrinfo", counting):
             await assert_url_allowed("http://cached.example/")
             await assert_url_allowed("http://cached.example/")
 
