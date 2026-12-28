@@ -485,6 +485,25 @@ async def test_host_allowlist_is_enforced(one_key):
     assert r.status_code == 421
 
 
+@pytest.mark.parametrize("origin,allowed", [
+    (None, True),
+    ("https://fetch.example", True),         # TLS ends at the tunnel; this was refused
+    ("http://fetch.example", True),
+    ("https://evil.example", False),
+    ("https://fetch.example.evil.example", False),
+    ("https://fetch.example:8443", False),
+    ("null", False),
+])
+async def test_origin_of_the_tunnel_hostname_is_accepted(one_key, monkeypatch, origin, allowed):
+    monkeypatch.setattr(serve_http, "ALLOWED_HOSTS", ["127.0.0.1", "localhost", "fetch.example"])
+    app = serve_http._build_app()
+    headers = {"host": "fetch.example"} | ({"origin": origin} if origin else {})
+    async with app.app.lifespan(app.app):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1") as c:
+            r = await c.post("/mcp?key=" + "k" * 40, json={}, headers=headers)
+    assert (r.status_code != 403) == allowed and r.status_code != 421
+
+
 # --- browser tier (needs Chromium) ------------------------------------------
 @pytest.fixture
 async def arena():
@@ -544,6 +563,8 @@ async def _fetch(url):
     r = await S.fetch_url_as_markdown(url, timeout_ms=15000, poll_budget_ms=3500)
     if "Executable doesn't exist" in r:
         pytest.skip("Chromium not installed")
+    # Every attack looks "blocked" if the browser never started.
+    assert S._headless_browser is not None and S._headless_browser.is_connected(), r
     return r
 
 

@@ -275,8 +275,11 @@ class Gate:
 
 # --- app construction (version-robust kwarg filtering) ---------------------
 def _build_app():
+    # The https origins have to be listed. FastMCP also accepts an Origin equal to
+    # the request's own, but TLS ends at the tunnel, so it sees http:// there.
     want = dict(path=MCP_PATH, stateless_http=True, transport="http",
-                host_origin_protection=True, allowed_hosts=ALLOWED_HOSTS)
+                host_origin_protection=True, allowed_hosts=ALLOWED_HOSTS,
+                allowed_origins=[f"https://{h}" for h in ALLOWED_HOSTS])
     params = inspect.signature(mcp.http_app).parameters
     missing = [k for k in want if k not in params]
     if missing:

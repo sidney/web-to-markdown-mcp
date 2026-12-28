@@ -155,7 +155,8 @@ service account and host are themselves confined.
   `Host` isn't allow-listed (421) or whose `Origin` isn't allowed (403).
   `WTM_ALLOWED_HOSTS` must include the tunnel hostname on deploy or every
   request gets a 421 — the classic "works on localhost, breaks behind the
-  tunnel" trap. It needs fastmcp 3.4.3 or later; with an older one the server
+  tunnel" trap. The accepted origins are `https://` plus each of those hosts, and
+  the server's own `http://` origin. It needs fastmcp 3.4.3 or later; with an older one the server
   refuses to start rather than run without the check.
 - **Streaming safety**: the gate is pure ASGI, not Starlette
   `BaseHTTPMiddleware`, which would buffer and break the streamable-HTTP event
@@ -217,4 +218,6 @@ document that is extracted.
   the tests that need no browser, checks that the tag is on `main` and matches
   every version number, builds with hash-pinned tools, and publishes from a
   separate job that is the only one able to authenticate to PyPI. Run the
-  browser tests locally before tagging: `pytest -m browser`.
+  browser tests locally before tagging: `pytest -m browser`. They fail if
+  Chromium is installed but cannot start, because a page that was never opened
+  would otherwise count as a blocked attack.
