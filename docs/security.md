@@ -130,10 +130,33 @@ Ubuntu 23.10 and later (through AppArmor), Docker's default seccomp profile, and
 anything running as root. Browser-tier fetches then fail with an error that
 names `WTM_CHROMIUM_SANDBOX`; tiers 1 and 2 are unaffected.
 
-Prefer allowing user namespaces for the Chromium binary (on Ubuntu, an AppArmor
-profile for its path). `WTM_CHROMIUM_SANDBOX=0` turns the sandbox off; a
-renderer exploit then has every right this process has, so use it only where the
-service account and host are themselves confined.
+Prefer allowing user namespaces for the Chromium binary. On Ubuntu that takes an
+AppArmor profile. This one, saved as `/etc/apparmor.d/wtm-chromium`, is for
+browsers installed with `PLAYWRIGHT_BROWSERS_PATH=/opt/wtm/browsers`; change the
+path to match yours:
+
+```
+abi <abi/4.0>,
+include <tunables/global>
+
+profile wtm-chromium /opt/wtm/browsers/chromium*/*/{chrome,headless_shell,chrome-headless-shell} flags=(unconfined) {
+  userns,
+
+  include if exists <local/wtm-chromium>
+}
+```
+
+Load it with `sudo apparmor_parser -r -W /etc/apparmor.d/wtm-chromium`; it is loaded
+at boot from then on. Like Ubuntu's own profile for Chrome it restricts nothing,
+and only exempts these programs from the user namespace rule. Keep the browsers
+where only root can write: whoever can replace a file at that path gets the
+exemption too. The default location, `~/.cache/ms-playwright`, does not meet that.
+Tested on Ubuntu 24.04 (ARM64), including in a systemd service with
+`ProtectSystem=strict`.
+
+`WTM_CHROMIUM_SANDBOX=0` turns the sandbox off; a renderer exploit then has every
+right this process has, so use it only where the service account and host are
+themselves confined.
 
 ## HTTP auth model (`serve_http.py`)
 
