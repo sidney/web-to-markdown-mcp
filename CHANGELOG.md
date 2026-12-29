@@ -1,8 +1,8 @@
 # Changelog
 
-## v0.7.0 (unreleased)
+## v0.7.0 (2026-12-29)
 
-Versions 0.5.0 to 0.6.0 have no protection against server-side request forgery (SSRF). A URL, or a page that redirects, could make them fetch services on the local machine or network and return the content, or read local files through `file://`. Upgrade if you fetch URLs or pages you do not control.
+Versions 0.5.0 to 0.6.0 have no protection against server-side request forgery (SSRF). A URL, or a page that redirects, could make them fetch services on the local machine or network and return the content, or read local files through `file://`. Upgrade if you fetch URLs or pages you do not control. See [GHSA-v7h4-px78-8w9p](https://github.com/sidney/web-to-markdown-mcp/security/advisories/GHSA-v7h4-px78-8w9p).
 
 ### Security
 - All outbound connections, from httpx and from Chromium, go through a local egress proxy (`_egress.py`) that checks the address it is about to connect to and refuses loopback, private, link-local and other non-public ones. This covers redirects, popups, WebSockets, prefetches and DNS rebinding. WebRTC is restricted to the same proxy.
