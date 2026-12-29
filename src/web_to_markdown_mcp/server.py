@@ -12,6 +12,7 @@ import asyncio
 import codecs
 import logging
 import os
+import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
@@ -47,6 +48,9 @@ _MAX_REDIRECTS = 5
 # whose real content requires a browser to render.
 _MIN_EXTRACTED_CHARS = 200
 _MIN_RAW_BYTES = 5000
+# An HTML page sent as text/plain. Only a whole page counts: Markdown files often
+# start with some other tag, such as a centred logo.
+_HTML_PAGE = re.compile(r"[\s\ufeff]*<(?:!doctype\s+html|html)[\s>]", re.IGNORECASE)
 
 # Hard limits. None of these may be raised by a tool argument.
 # The page-size cap applies after decompression, and to the rendered DOM. The
@@ -193,8 +197,8 @@ async def fetch_url_as_markdown(
 
     First tries a plain HTTP request with an Accept: text/markdown header.
     If the server responds with Content-Type: text/markdown (e.g. Cloudflare
-    Markdown for Agents sites), the body is returned immediately without
-    launching a browser.
+    Markdown for Agents sites) or text/plain, the body is returned as it is,
+    without launching a browser.
 
     Otherwise, uses patchright (a Playwright fork with anti-detection
     patches) to drive real Chromium, which clears most Cloudflare bot
@@ -436,7 +440,8 @@ async def _try_http(url: str) -> str | None:
     """Attempt to satisfy the request without launching a browser.
 
     Tier 1: if the server responds with Content-Type: text/markdown, return
-    the body directly (Cloudflare Markdown for Agents and similar).
+    the body directly (Cloudflare Markdown for Agents and similar). The same
+    goes for text/plain, unless the body is really an HTML page.
 
     Tier 2: if the server returns HTML, try trafilatura on it. Pages with
     static prose content (example.com, docs sites, blogs) yield clean
@@ -461,6 +466,11 @@ async def _try_http(url: str) -> str | None:
         content_type = r.headers.get("content-type", "").split(";", 1)[0].strip().lower()
         if content_type == "text/markdown":
             logger.debug("fast-path tier 1: native markdown from %s", url)
+            return text
+        # Many sites send Markdown as text/plain. Parsing it as HTML loses its
+        # line breaks and indentation, and anything that looks like a tag.
+        if content_type == "text/plain" and text.strip() and not _HTML_PAGE.match(text):
+            logger.debug("fast-path tier 1: plain text from %s", url)
             return text
         md = await _extract(text, url)
         if md:

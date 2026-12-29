@@ -12,7 +12,7 @@ Most MCP web-fetch tools either:
 
 This server uses a three-tier strategy, using the fastest approach that works for each URL:
 
-1. **Native markdown fast-path.** Every request first tries a plain HTTP GET with an `Accept: text/markdown` header. Servers that support content negotiation — such as Cloudflare-hosted sites with [Markdown for Agents](https://developers.cloudflare.com/fundamentals/reference/markdown-for-agents/) enabled — respond with `Content-Type: text/markdown`, and the body is returned immediately with no browser overhead.
+1. **Native markdown fast-path.** Every request first tries a plain HTTP GET with an `Accept: text/markdown` header. Servers that support content negotiation — such as Cloudflare-hosted sites with [Markdown for Agents](https://developers.cloudflare.com/fundamentals/reference/markdown-for-agents/) enabled — respond with `Content-Type: text/markdown`, and the body is returned immediately with no browser overhead. Plain text (`text/plain`) is also returned as it is: many sites send Markdown that way, including GitHub's raw files and many `llms.txt` files.
 
 2. **Plain HTTP + extraction.** If the server returns HTML, [trafilatura](https://trafilatura.readthedocs.io) extracts the article body as clean Markdown directly from the static response. Heuristics detect JS shells — pages that return only a "JavaScript required" stub in the static HTML — and fall through to tier 3 for those.
 

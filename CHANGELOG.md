@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.7.1 (2026-12-30)
+
+### Fixed
+- Pages sent as `text/plain` are returned unchanged. They were parsed as HTML, which garbled Markdown and code: line breaks, indentation and anything that looked like a tag were lost. An HTML page labelled `text/plain` is still extracted.
+
 ## v0.7.0 (2026-12-29)
 
 Versions 0.5.0 to 0.6.0 have no protection against server-side request forgery (SSRF). A URL, or a page that redirects, could make them fetch services on the local machine or network and return the content, or read local files through `file://`. Upgrade if you fetch URLs or pages you do not control. See [GHSA-v7h4-px78-8w9p](https://github.com/sidney/web-to-markdown-mcp/security/advisories/GHSA-v7h4-px78-8w9p).
